@@ -320,6 +320,20 @@
         <div id="authError" class="auth-error" style="display:none"></div>
         <!-- 网络状态 -->
         <div id="authNetStatus" class="text-center text-xs mt-2" style="color:var(--text-secondary)"></div>
+        <!-- 多设备账号同步 -->
+        <details class="mt-4 mb-4 text-xs" style="color:var(--text-secondary)">
+            <summary class="cursor-pointer select-none" style="padding:6px 0">🔗 多设备同步（电脑 / 手机用同一个账号）</summary>
+            <div class="mt-2 p-3 rounded-lg" style="background:var(--border)">
+                <div id="syncIdText" class="mb-2 break-all">本机同步码：读取中…</div>
+                <div class="flex gap-2 mb-2">
+                    <button type="button" class="auth-tab flex-1 py-2 rounded" onclick="copySyncLink()">📋 复制配对链接</button>
+                    <button type="button" class="auth-tab flex-1 py-2 rounded" onclick="pasteSyncLink()">📥 读取剪贴板</button>
+                </div>
+                <input id="syncInput" class="auth-input mb-2" placeholder="粘贴配对链接或同步码">
+                <button type="button" class="auth-tab w-full py-2 rounded" onclick="applySyncInput()">接入同一账号</button>
+                <div class="mt-2" style="line-height:1.7">用法：在已注册的设备点「复制配对链接」，把链接发到另一台设备打开（或粘贴后点接入），再用同一个手机号和密码登录。</div>
+            </div>
+        </details>
         <!-- 登录表单 -->
         <form id="loginForm" onsubmit="handleLogin(event)">
             <div class="mb-4">
@@ -1057,6 +1071,187 @@ function getLocalAccountData(account) {
     try { return JSON.parse(localStorage.getItem(getLocalAccountDataKey(account))); } catch { return null; }
 }
 
+// ===== 多设备账号同步：配对链接 =====
+// 索引 blob ID 原来只存本机 localStorage，电脑手机各建各的，导致同手机号被当成两个账号。
+// 配对链接把另一台设备指向同一个索引，并把两边账号（含密码哈希和数据）合并。
+function getSyncId() { return localStorage.getItem(INDEX_BLOB_KEY) || ''; }
+
+async function readCloudBlob(id) {
+    if (!id) return null;
+    try {
+        const r = await fetchWithRetry(JSONBLOB_API + '/' + id, { headers: { 'Accept': 'application/json' } });
+        if (!r.ok) return null;
+        return await r.json();
+    } catch (e) { return null; }
+}
+
+function syncIdFromText(text) {
+    const s = (text || '').trim();
+    if (!s) return '';
+    try {
+        const u = new URL(s, location.href);
+        const p = u.searchParams.get('sync');
+        if (p) return decodeURIComponent(p);
+    } catch (e) { /* 不是链接就当同步码处理 */ }
+    const m = s.match(/[?&]sync=([^&#\s]+)/);
+    if (m) { try { return decodeURIComponent(m[1]); } catch (e) { return m[1]; } }
+    return /^[A-Za-z0-9_-]{10,64}$/.test(s) ? s : '';
+}
+
+function removeSyncParam() {
+    try {
+        const u = new URL(location.href);
+        if (u.searchParams.has('sync')) {
+            u.searchParams.delete('sync');
+            history.replaceState(null, '', u.toString());
+        }
+    } catch (e) { /* ignore */ }
+}
+
+async function copyText(text) {
+    try {
+        if (navigator.clipboard && window.isSecureContext) {
+            await navigator.clipboard.writeText(text);
+            return true;
+        }
+    } catch (e) { /* fallback below */ }
+    try {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        const ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        return ok;
+    } catch (e) { return false; }
+}
+
+async function updateSyncIdUI() {
+    const el = document.getElementById('syncIdText');
+    if (!el) return;
+    const id = getSyncId();
+    el.textContent = '本机同步码：' + (id || '尚未创建（登录后自动生成）');
+}
+
+async function copySyncLink() {
+    let id = getSyncId();
+    if (!id) {
+        const r = await ensureAccountIndex();
+        id = r.indexBlobId || getSyncId();
+    }
+    if (!id) {
+        showToast('云端暂不可用，无法生成配对链接', 'error');
+        return;
+    }
+    const u = new URL(location.href);
+    u.searchParams.set('sync', id);
+    const ok = await copyText(u.toString());
+    updateSyncIdUI();
+    showToast(ok ? '配对链接已复制，发给另一台设备打开即可' : ('复制失败，请手动复制：' + u.toString()), ok ? 'success' : 'error');
+}
+
+async function pasteSyncLink() {
+    const input = document.getElementById('syncInput');
+    if (!input) return;
+    try {
+        if (!navigator.clipboard || !window.isSecureContext) throw new Error('no clipboard');
+        const text = await navigator.clipboard.readText();
+        input.value = text;
+        showToast('已读取剪贴板，请点「接入同一账号」', 'success');
+    } catch (e) {
+        input.focus();
+        showToast('浏览器不支持读取剪贴板，请手动粘贴', 'error');
+    }
+}
+
+async function applySyncInput() {
+    const input = document.getElementById('syncInput');
+    const id = syncIdFromText(input ? input.value : '');
+    if (!id) { showToast('配对码格式不对', 'error'); return; }
+    await applySyncId(id);
+}
+
+async function dataUpdatedAt(accInfo) {
+    if (!accInfo || !accInfo.dataBlobId) return 0;
+    const d = await readCloudBlob(accInfo.dataBlobId);
+    return d && d.updatedAt ? Number(d.updatedAt) || 0 : 0;
+}
+
+// 同手机号两台设备各注册过一次：保留数据更新的那份，并让两边旧密码都能登录
+async function mergeDuplicateAccount(account, targetAccId, legacyAccId) {
+    if (!legacyAccId || legacyAccId === targetAccId) return targetAccId;
+    const [targetAcc, legacyAcc] = await Promise.all([readCloudBlob(targetAccId), readCloudBlob(legacyAccId)]);
+    if (!legacyAcc) return targetAccId;
+    if (!targetAcc) return legacyAccId;
+    const [targetTime, legacyTime] = await Promise.all([dataUpdatedAt(targetAcc), dataUpdatedAt(legacyAcc)]);
+    const winner = legacyTime > targetTime ? legacyAcc : targetAcc;
+    const loser  = legacyTime > targetTime ? targetAcc : legacyAcc;
+    const hashes = [];
+    [winner.passwordHash, loser.passwordHash].concat(winner.altPasswordHashes || [], loser.altPasswordHashes || [])
+        .forEach(h => { if (h && hashes.indexOf(h) === -1) hashes.push(h); });
+    winner.altPasswordHashes = hashes;
+    try {
+        await fetchWithRetry(JSONBLOB_API + '/' + (legacyTime > targetTime ? legacyAccId : targetAccId), {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+            body: JSON.stringify(winner)
+        });
+    } catch (e) { console.log('合并密码哈希失败:', e.message); }
+    return legacyTime > targetTime ? legacyAccId : targetAccId;
+}
+
+async function applySyncId(targetId) {
+    showAuthError('正在接入同一账号…', true);
+    const target = await readCloudBlob(targetId);
+    if (!target || !target.accounts) {
+        showAuthError('配对码无效或云端不可达');
+        return;
+    }
+    const oldId = getSyncId();
+    if (oldId && oldId !== targetId) {
+        const legacy = await readCloudBlob(oldId);
+        if (legacy && legacy.accounts) {
+            for (const [account, accId] of Object.entries(legacy.accounts)) {
+                if (!target.accounts[account]) {
+                    target.accounts[account] = accId;
+                } else {
+                    target.accounts[account] = await mergeDuplicateAccount(account, target.accounts[account], accId);
+                }
+                saveToLocalAccountMap(account, target.accounts[account]);
+            }
+            target.version = 3;
+            try {
+                const r = await fetchWithRetry(JSONBLOB_API + '/' + targetId, {
+                    method: 'PUT',
+                    headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+                    body: JSON.stringify(target)
+                });
+                if (!r.ok) throw new Error('HTTP ' + r.status);
+            } catch (e) {
+                showAuthError('账号合并失败：' + e.message);
+                return;
+            }
+        }
+    }
+    localStorage.setItem(INDEX_BLOB_KEY, targetId);
+    removeSyncParam();
+    // 让本机重新走一遍登录，避免继续用旧账号的数据 blob
+    [SESSION_KEY, NICKNAME_KEY, DATABLOB_KEY, ACCBLOB_KEY].forEach(k => localStorage.removeItem(k));
+    _dataCache = null;
+    updateSyncIdUI();
+    showAuthError('已接入同一账号，请用这个手机号重新登录', true);
+    showToast('已接入同一账号体系，请重新登录', 'success');
+    setTimeout(() => location.reload(), 1200);
+}
+
+async function handleSyncParam() {
+    const id = syncIdFromText(new URL(location.href).searchParams.get('sync') || '');
+    if (id) await applySyncId(id);
+    else await updateSyncIdUI();
+}
+
 // 确保云端账号索引存在，不存在则创建
 async function ensureAccountIndex() {
     let indexBlobId = localStorage.getItem(INDEX_BLOB_KEY);
@@ -1070,6 +1265,24 @@ async function ensureAccountIndex() {
             if (resp.ok) {
                 const data = await resp.json();
                 if (data && data._type === 'account_index') {
+                    // 把本机备份过的账号补回索引（换设备/配对后尤其有用）
+                    const localMap = getLocalAccountMap();
+                    let changed = false;
+                    Object.keys(localMap).forEach(k => {
+                        if (!data.accounts) data.accounts = {};
+                        if (!data.accounts[k]) { data.accounts[k] = localMap[k]; changed = true; }
+                    });
+                    if (changed) {
+                        try {
+                            const put = await fetchWithRetry(JSONBLOB_API + '/' + indexBlobId, {
+                                method: 'PUT',
+                                headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' },
+                                body: JSON.stringify(data)
+                            });
+                            if (!put.ok) throw new Error('HTTP ' + put.status);
+                        } catch (e) { console.log('补回本机账号到索引失败:', e.message); }
+                    }
+                    updateSyncIdUI();
                     return { indexBlobId, index: data, online: true };
                 }
                 // 数据存在但不是索引类型，删除旧ID，下面重建
@@ -1498,7 +1711,8 @@ async function handleLogin(e) {
                     });
                     if (accResp.ok) {
                         const accInfo = await accResp.json();
-                        if (accInfo.passwordHash === hashedPwd) {
+                        const passwordOK = accInfo.passwordHash === hashedPwd || (accInfo.altPasswordHashes || []).indexOf(hashedPwd) !== -1;
+                        if (passwordOK) {
                             // 补回云端索引
                             if (index && index.accounts && !index.accounts[account]) {
                                 try {
@@ -1513,7 +1727,9 @@ async function handleLogin(e) {
                             localStorage.setItem(ACCBLOB_KEY, accBlobId);
                             saveToLocalAccountMap(account, accBlobId);
                             showToast('登录成功', 'success');
-                            await onLoginSuccess(accInfo.nickname);
+                            // 登录本身已成功；后续界面初始化失败也不能倒退回本地账号
+                            try { await onLoginSuccess(accInfo.nickname); }
+                            catch (e) { console.error('登录后界面初始化失败:', e); }
                             return;
                         } else {
                             showAuthError('密码错误');
@@ -1531,7 +1747,8 @@ async function handleLogin(e) {
     const localAccounts = getLocalAccounts();
     const localAcc = localAccounts[account];
     if (localAcc) {
-        if (localAcc.passwordHash === hashedPwd) {
+        const localPasswordOK = localAcc.passwordHash === hashedPwd || (localAcc.altPasswordHashes || []).indexOf(hashedPwd) !== -1;
+        if (localPasswordOK) {
             localStorage.setItem(SESSION_KEY, account);
             localStorage.setItem(NICKNAME_KEY, localAcc.nickname);
             localStorage.setItem(DATABLOB_KEY, localAcc.dataBlobId || '');
@@ -2349,6 +2566,15 @@ function refreshDashboard() {
         return false;
     });
 
+    const incomplete = todayTasks.filter(t => {
+        if (t.repeat && t.repeat !== 'none') return !(t.completedDates || []).includes(todayStr);
+        return !t.completed;
+    });
+    const completed = todayTasks.filter(t => {
+        if (t.repeat && t.repeat !== 'none') return (t.completedDates || []).includes(todayStr);
+        return t.completed;
+    });
+
     document.getElementById('stat-today').textContent = incomplete.length;
     document.getElementById('stat-completed').textContent = completed.length;
 
@@ -2362,14 +2588,6 @@ function refreshDashboard() {
     document.getElementById('stat-weekrate').textContent = Math.round(weekTasks.length / weekTotal * 100) + '%';
 
     const dashList = document.getElementById('dashTaskList');
-    const incomplete = todayTasks.filter(t => {
-        if (t.repeat && t.repeat !== 'none') return !(t.completedDates || []).includes(todayStr);
-        return !t.completed;
-    });
-    const completed = todayTasks.filter(t => {
-        if (t.repeat && t.repeat !== 'none') return (t.completedDates || []).includes(todayStr);
-        return t.completed;
-    });
     if (todayTasks.length === 0) {
         dashList.innerHTML = `<p class="text-center py-8" style="color:var(--text-secondary)">暂无今日任务，点击右上角添加</p>`;
     } else {
@@ -4551,6 +4769,8 @@ function triggerPhoenixFlame() {
 
 // ===== 初始化 =====
 document.addEventListener('DOMContentLoaded', async () => {
+    // 若从配对链接进入，先接入同一账号索引（会合并旧账号并刷新页面）
+    await handleSyncParam();
     // 检测网络状态并显示
     const netEl = document.getElementById('authNetStatus');
     if (netEl) {
